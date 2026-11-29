@@ -95,6 +95,11 @@ class ScreenRecorder: ObservableObject {
         return url
     }
 
+    func cancelRecording() {
+        guard isRecording else { return }
+        cleanup(removeOutputFile: true)
+    }
+
     // MARK: - Private
 
     private func startStream(

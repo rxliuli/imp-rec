@@ -11,6 +11,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var editorState: EditorState?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        cleanupStaleTempRecordings()
         setupStatusItem()
         setupContentPicker()
 
@@ -29,10 +30,34 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if let tempURL = editorState?.videoURL {
+            editorState?.cleanup()
+            try? FileManager.default.removeItem(at: tempURL)
+        }
         if recorder.isRecording {
-            Task { _ = await recorder.stopRecording() }
+            recorder.cancelRecording()
         }
         SCContentSharingPicker.shared.remove(self)
+    }
+
+    private func cleanupStaleTempRecordings() {
+        let tmpDir = FileManager.default.temporaryDirectory
+        guard
+            let entries = try? FileManager.default.contentsOfDirectory(
+                at: tmpDir, includingPropertiesForKeys: nil)
+        else { return }
+
+        let stale = entries.filter { url in
+            let name = url.lastPathComponent
+            return name.hasPrefix("imp-rec-") && name.hasSuffix(".mov")
+        }
+        guard !stale.isEmpty else { return }
+
+        DispatchQueue.global(qos: .utility).async {
+            for url in stale {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
     }
 
     private let iconConfig = NSImage.SymbolConfiguration(pointSize: 16, weight: .medium)
@@ -118,6 +143,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func showEditor(with videoURL: URL) {
+        if editorWindow != nil {
+            closeEditor()
+        }
+
         let state = EditorState(videoURL: videoURL)
         editorState = state
 
