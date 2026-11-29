@@ -166,6 +166,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func closeEditor() {
+        let tempURL = editorState?.videoURL
         editorState?.cleanup()
         editorWindow?.orderOut(nil)
         let window = editorWindow
@@ -174,6 +175,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         editorState = nil
         DispatchQueue.main.async {
             window?.contentView = nil
+            if let tempURL {
+                try? FileManager.default.removeItem(at: tempURL)
+            }
         }
     }
 }

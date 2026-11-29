@@ -111,6 +111,7 @@ final class EditorState: ObservableObject {
         if let o = timeObserver { player?.removeTimeObserver(o); timeObserver = nil }
         if let o = endObserver { NotificationCenter.default.removeObserver(o); endObserver = nil }
         player?.pause()
+        player?.replaceCurrentItem(with: nil)
     }
 
     func exportVideo() async -> URL? {
