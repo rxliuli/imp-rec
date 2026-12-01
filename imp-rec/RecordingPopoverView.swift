@@ -12,6 +12,7 @@ final class EditorState: ObservableObject {
     @Published var trimStart: Double = 0
     @Published var trimEnd: Double = 0
     @Published var isPlaying = false
+    @Published var isChoosingSaveDirectory = false
     @Published var isExporting = false
     var wasPlayingBeforeDrag = false
 
@@ -114,20 +115,24 @@ final class EditorState: ObservableObject {
         player?.replaceCurrentItem(with: nil)
     }
 
+    @MainActor
     func exportVideo() async -> URL? {
+        guard !isExporting, !isChoosingSaveDirectory else { return nil }
+
+        isChoosingSaveDirectory = true
+        let saveDirectory = await SaveDirectoryStore.resolveOrSelectDirectory()
+        isChoosingSaveDirectory = false
+
+        guard let saveDirectory else {
+            return nil
+        }
+        defer { saveDirectory.stopAccessing() }
+
         isExporting = true
         defer { isExporting = false }
 
         do {
-            let moviesDir =
-                FileManager.default.urls(for: .moviesDirectory, in: .userDomainMask)[0]
-                .appendingPathComponent("imp-rec", isDirectory: true)
-            try FileManager.default.createDirectory(at: moviesDir, withIntermediateDirectories: true)
-
-            let formatter = DateFormatter()
-            formatter.dateFormat = "yyyy-MM-dd-HHmmss"
-            let outputURL = moviesDir.appendingPathComponent(
-                "imp-rec-\(formatter.string(from: Date())).mp4")
+            let outputURL = uniqueOutputURL(in: saveDirectory.url)
 
             let ffmpeg = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"]
                 .first { FileManager.default.isExecutableFile(atPath: $0) }
@@ -143,11 +148,25 @@ final class EditorState: ObservableObject {
             }
 
             try? FileManager.default.removeItem(at: videoURL)
+            NSWorkspace.shared.activateFileViewerSelecting([outputURL])
             return outputURL
         } catch {
             print("Export failed: \(error)")
             return nil
         }
+    }
+
+    private func uniqueOutputURL(in directory: URL) -> URL {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd-HHmmss"
+        let baseName = "imp-rec-\(formatter.string(from: Date()))"
+        var candidate = directory.appendingPathComponent("\(baseName).mp4")
+        var suffix = 2
+        while FileManager.default.fileExists(atPath: candidate.path) {
+            candidate = directory.appendingPathComponent("\(baseName)-\(suffix).mp4")
+            suffix += 1
+        }
+        return candidate
     }
 
     // MARK: Private
@@ -343,14 +362,13 @@ struct EditorView: View {
 
                     Button("Save") {
                         Task {
-                            if let url = await state.exportVideo() {
-                                NSWorkspace.shared.activateFileViewerSelecting([url])
+                            if await state.exportVideo() != nil {
                                 onDone()
                             }
                         }
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(state.isExporting || state.duration == 0)
+                    .disabled(state.isExporting || state.isChoosingSaveDirectory || state.duration == 0)
                 }
             }
             .padding(.horizontal, 12)

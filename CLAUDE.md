@@ -20,7 +20,7 @@ open build/Debug/imp-rec.app
 - **Menu bar only** — `LSUIElement = true`, no Dock icon, no main window
 - **Left-click** status item → toggle recording (start/stop)
 - **Right-click** status item → context menu (quit)
-- **ScreenCaptureKit** → `AVAssetWriter` (H.264 .mov) → `~/Movies/imp-rec/`
+- **ScreenCaptureKit** → `AVAssetWriter` (H.264 .mov) → user-selected save folder (persisted via security-scoped bookmark)
 - Post-recording popover with video preview and "Reveal in Finder"
 
 ## Key files
@@ -31,3 +31,4 @@ open build/Debug/imp-rec.app
 | `AppDelegate.swift` | `NSStatusItem` setup, click handling, popover |
 | `ScreenRecorder.swift` | ScreenCaptureKit capture + AVAssetWriter |
 | `RecordingPopoverView.swift` | Post-recording SwiftUI popover |
+| `SaveDirectoryStore.swift` | One-time save folder selection and security-scoped bookmark persistence |
