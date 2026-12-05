@@ -194,7 +194,7 @@ final class EditorState: ObservableObject {
                     "-ss", String(format: "%.3f", start),
                     "-to", String(format: "%.3f", end),
                     "-c:v", "libx264", "-preset", "medium", "-crf", "23",
-                    "-pix_fmt", "yuv420p", "-an", output.path,
+                    "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-an", output.path,
                 ]
                 p.standardOutput = FileHandle.nullDevice
                 p.standardError = FileHandle.nullDevice
@@ -237,7 +237,9 @@ final class EditorState: ObservableObject {
             AVVideoAverageBitRateKey: targetBitRate,
             AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
             AVVideoH264EntropyModeKey: AVVideoH264EntropyModeCABAC,
-            AVVideoMaxKeyFrameIntervalKey: 60,
+            AVVideoAllowFrameReorderingKey: true,
+            AVVideoMaxKeyFrameIntervalKey: 240,
+            AVVideoMaxKeyFrameIntervalDurationKey: 8.0,
             AVVideoQualityKey: 0.5,
         ]
 
@@ -253,6 +255,7 @@ final class EditorState: ObservableObject {
         ]
 
         let writer = try AVAssetWriter(url: output, fileType: .mp4)
+        writer.shouldOptimizeForNetworkUse = true
         let writerInput = AVAssetWriterInput(mediaType: .video, outputSettings: writerSettings)
         writerInput.expectsMediaDataInRealTime = false
         writerInput.transform = transform
