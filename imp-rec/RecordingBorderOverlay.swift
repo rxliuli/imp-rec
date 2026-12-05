@@ -2,7 +2,8 @@ import AppKit
 import CoreGraphics
 import Foundation
 
-/// Non-interactive dashed border frame shown around a custom `.region` while recording.
+/// Non-interactive dashed border frame shown around a static capture region (`.region` or
+/// clicked-window `.window`) while recording.
 ///
 /// Drawn just outside the captured region (`outset = 2 pt`, folding inward only on physical
 /// screen edges), fully click-through (`ignoresMouseEvents = true`), hidden during Mission Control
@@ -16,6 +17,8 @@ final class RecordingBorderOverlay {
     }
 
     private var panel: NSPanel?
+    private var activeDisplayID: CGDirectDisplayID?
+    private var activeGeometry: Geometry?
 
     static func computeGeometry(
         cgGlobalRect: CGRect,
@@ -49,11 +52,47 @@ final class RecordingBorderOverlay {
         return Geometry(panelFrame: panelFrame, localStrokeRect: localStrokeRect)
     }
 
-    func show(displayID: CGDirectDisplayID, cgGlobalRect: CGRect) {
-        hide()
-
+    /// Resolves the screen containing the largest portion of `cgGlobalRect` and shows the
+    /// dashed border around its visible intersection (matching `ScreenRecorder`'s display crop).
+    func show(forWindowFrame cgGlobalRect: CGRect) {
         let screens = NSScreen.screens
         guard !screens.isEmpty else { return }
+        let primaryScreen = screens.first { $0.frame.origin == .zero } ?? screens[0]
+        let primaryHeight = primaryScreen.frame.height
+
+        var bestDisplayID: CGDirectDisplayID?
+        var bestVisibleRect: CGRect = .null
+        var bestArea: CGFloat = 0
+
+        for screen in screens {
+            guard
+                let displayID = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")]
+                    as? CGDirectDisplayID
+            else { continue }
+            let cgScreenFrame = CaptureGeometry.appKitToCG(
+                screen.frame, primaryScreenHeight: primaryHeight)
+            let intersection = cgGlobalRect.intersection(cgScreenFrame)
+            guard !intersection.isNull else { continue }
+            let area = intersection.width * intersection.height
+            if area > bestArea {
+                bestArea = area
+                bestDisplayID = displayID
+                bestVisibleRect = intersection
+            }
+        }
+
+        guard let displayID = bestDisplayID,
+            bestVisibleRect.width >= 2, bestVisibleRect.height >= 2
+        else { return }
+        show(displayID: displayID, cgGlobalRect: bestVisibleRect)
+    }
+
+    func show(displayID: CGDirectDisplayID, cgGlobalRect: CGRect) {
+        let screens = NSScreen.screens
+        guard !screens.isEmpty else {
+            hide()
+            return
+        }
         let primaryScreen = screens.first { $0.frame.origin == .zero } ?? screens[0]
         let screen =
             screens.first {
@@ -68,7 +107,16 @@ final class RecordingBorderOverlay {
         )
         guard !geometry.panelFrame.isNull, geometry.panelFrame.width >= 4,
             geometry.panelFrame.height >= 4
-        else { return }
+        else {
+            hide()
+            return
+        }
+
+        if panel != nil, activeDisplayID == displayID, activeGeometry == geometry {
+            return
+        }
+
+        hide()
 
         let panel = NSPanel(
             contentRect: geometry.panelFrame,
@@ -93,6 +141,8 @@ final class RecordingBorderOverlay {
         panel.contentView = borderView
         panel.orderFrontRegardless()
         self.panel = panel
+        self.activeDisplayID = displayID
+        self.activeGeometry = geometry
     }
 
     func hide() {
@@ -100,6 +150,8 @@ final class RecordingBorderOverlay {
         panel.orderOut(nil)
         panel.close()
         self.panel = nil
+        self.activeDisplayID = nil
+        self.activeGeometry = nil
     }
 }
 

@@ -15,8 +15,11 @@ class ScreenRecorder: ObservableObject {
     private var streamOutput: RecordingStreamOutput?
     private var assetWriter: AVAssetWriter?
     private var videoInput: AVAssetWriterInput?
-    private var windowTrackingTask: Task<Void, Never>?
     private(set) var outputURL: URL?
+    /// Exact static screen region being captured (in CoreGraphics global coordinates),
+    /// set for both `.region` and clicked-window `.window` captures so the dashed
+    /// recording border matches the encoded frame boundaries.
+    private(set) var activeCaptureRegion: (displayID: CGDirectDisplayID, globalRect: CGRect)?
 
     private let captureQueue = DispatchQueue(
         label: "com.rxliuli.imp-rec.capture", qos: .userInitiated)
@@ -36,29 +39,27 @@ class ScreenRecorder: ObservableObject {
                     logger.warning("Selected window \(windowID) is no longer available")
                     return
                 }
-                if let cropped = await makeDisplayCroppedCapture(
-                    for: targetWindow, in: content, fallbackScale: 2)
+                if let regionCapture = await makeWindowRegionCapture(
+                    for: targetWindow, in: content, selfPID: selfPID)
                 {
                     do {
                         try await startStream(
-                            filter: cropped.filter,
-                            config: cropped.config,
-                            width: cropped.width,
-                            height: cropped.height,
-                            cornerMask: cropped.cornerMask
+                            filter: regionCapture.filter,
+                            config: regionCapture.config,
+                            width: regionCapture.width,
+                            height: regionCapture.height,
+                            cornerMask: regionCapture.cornerMask
+                        )
+                        activeCaptureRegion = (
+                            regionCapture.displayID, regionCapture.capturedRect
                         )
                         logger.notice(
-                            "Started overlay single-window capture \(cropped.width)x\(cropped.height) excluded=\(cropped.excludedCount) cornerRemaps=\(cropped.cornerMask?.remaps.count ?? 0)"
-                        )
-                        startWindowTracking(
-                            windowID: cropped.windowID,
-                            displayFrame: cropped.displayFrame,
-                            baseConfig: cropped.config
+                            "Started static window-region capture \(regionCapture.width)x\(regionCapture.height) cornerRemaps=\(regionCapture.cornerMask?.remaps.count ?? 0)"
                         )
                         return
                     } catch {
                         logger.warning(
-                            "Display-cropped overlay capture failed, falling back to window filter: \(error.localizedDescription, privacy: .public)"
+                            "Window-region capture failed, falling back to window filter: \(error.localizedDescription, privacy: .public)"
                         )
                         cleanup(removeOutputFile: true)
                     }
@@ -95,6 +96,13 @@ class ScreenRecorder: ObservableObject {
                     width: width,
                     height: height
                 )
+                let capturedRect = CGRect(
+                    x: display.frame.origin.x + sourceRect.origin.x,
+                    y: display.frame.origin.y + sourceRect.origin.y,
+                    width: sourceRect.width,
+                    height: sourceRect.height
+                )
+                activeCaptureRegion = (display.displayID, capturedRect)
                 logger.notice(
                     "Started region capture \(width)x\(height) sourceRect=(\(sourceRect.origin.x),\(sourceRect.origin.y),\(sourceRect.width),\(sourceRect.height))"
                 )
@@ -120,6 +128,7 @@ class ScreenRecorder: ObservableObject {
                     width: width,
                     height: height
                 )
+                activeCaptureRegion = nil
                 logger.notice("Started display capture \(width)x\(height) displayID=\(display.displayID)")
             }
         } catch {
@@ -157,6 +166,7 @@ class ScreenRecorder: ObservableObject {
                 height: height,
                 streamCornerMaskScale: streamCornerMaskScale
             )
+            activeCaptureRegion = nil
             logger.notice("Started window-filter fallback capture \(width)x\(height)")
         } catch {
             logger.error("Failed to start recording: \(error.localizedDescription, privacy: .public)")
@@ -166,9 +176,6 @@ class ScreenRecorder: ObservableObject {
 
     func stopRecording() async -> URL? {
         guard isRecording else { return nil }
-
-        windowTrackingTask?.cancel()
-        windowTrackingTask = nil
 
         do {
             try await stream?.stopCapture()
@@ -286,22 +293,25 @@ class ScreenRecorder: ObservableObject {
         return (width, height)
     }
 
-    private struct DisplayCroppedCapture {
+    private struct WindowRegionCapture {
         let filter: SCContentFilter
         let config: SCStreamConfiguration
         let width: Int
         let height: Int
-        let displayFrame: CGRect
-        let windowID: CGWindowID
-        let excludedCount: Int
+        let displayID: CGDirectDisplayID
+        let capturedRect: CGRect
         let cornerMask: WindowCornerMask?
     }
 
-    private func makeDisplayCroppedCapture(
+    /// Captures a static display region snapped to `targetWindow`'s initial on-screen bounds,
+    /// preserving popups, context menus, Liquid Glass backdrop blur, and real window chrome,
+    /// while applying a one-shot ``WindowCornerMask`` so the four rounded corners never leak
+    /// desktop pixels behind the window.
+    private func makeWindowRegionCapture(
         for targetWindow: SCWindow,
         in content: SCShareableContent,
-        fallbackScale: Float
-    ) async -> DisplayCroppedCapture? {
+        selfPID: pid_t
+    ) async -> WindowRegionCapture? {
         let windowFrame = targetWindow.frame
         guard
             let display = content.displays.max(by: { a, b in
@@ -318,29 +328,9 @@ class ScreenRecorder: ObservableObject {
             return nil
         }
 
-        // Exclude normal windows of other apps stacked above targetWindow, while keeping
-        // desktop + windows behind targetWindow (needed for Liquid Glass / backdrop blur)
-        // and same-app popups/menus/child windows.
-        var excludedWindows: [SCWindow] = []
-        let targetPID = targetWindow.owningApplication?.processID
-        let selfPID = ProcessInfo.processInfo.processIdentifier
-        if let above = try? await SCShareableContent.excludingDesktopWindows(
-            false, onScreenWindowsOnlyAbove: targetWindow)
-        {
-            excludedWindows = above.windows.filter { w in
-                guard w.windowID != targetWindow.windowID else { return false }
-                let pid = w.owningApplication?.processID
-                if pid == selfPID { return true }
-                if let targetPID, pid == targetPID { return false }
-                return w.windowLayer == 0
-            }
-        }
-
-        let displayFilter = SCContentFilter(display: display, excludingWindows: excludedWindows)
-        let rawScale =
-            displayFilter.pointPixelScale > 0
-            ? displayFilter.pointPixelScale : fallbackScale
-        let scale = CGFloat(rawScale > 0 ? rawScale : 2)
+        let displayFilter = makeSelfExcludingDisplayFilter(
+            display: display, in: content, selfPID: selfPID)
+        let scale = resolveScale(for: displayFilter, displayID: display.displayID)
         let (width, height, sourceRect) = computeSnappedCrop(
             visibleFrame: visibleFrame, displayFrame: display.frame, scale: scale)
 
@@ -364,14 +354,13 @@ class ScreenRecorder: ObservableObject {
             config.pixelFormat = kCVPixelFormatType_32BGRA
         }
 
-        return DisplayCroppedCapture(
+        return WindowRegionCapture(
             filter: displayFilter,
             config: config,
             width: width,
             height: height,
-            displayFrame: display.frame,
-            windowID: targetWindow.windowID,
-            excludedCount: excludedWindows.count,
+            displayID: display.displayID,
+            capturedRect: capturedRect,
             cornerMask: cornerMask
         )
     }
@@ -428,52 +417,10 @@ class ScreenRecorder: ObservableObject {
         return (width, height, CGRect(x: localX, y: localY, width: snappedW, height: snappedH))
     }
 
-    private func startWindowTracking(
-        windowID: CGWindowID,
-        displayFrame: CGRect,
-        baseConfig: SCStreamConfiguration
-    ) {
-        let fixedWidth = baseConfig.sourceRect.width
-        let fixedHeight = baseConfig.sourceRect.height
-        var lastRect = baseConfig.sourceRect
-
-        windowTrackingTask = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 100_000_000)
-                guard !Task.isCancelled, let self, let stream = self.stream else { break }
-                guard let bounds = Self.currentWindowBounds(windowID: windowID) else { continue }
-
-                let maxX = max(0, displayFrame.width - fixedWidth)
-                let maxY = max(0, displayFrame.height - fixedHeight)
-                let localX = min(max(0, bounds.origin.x - displayFrame.origin.x), maxX)
-                let localY = min(max(0, bounds.origin.y - displayFrame.origin.y), maxY)
-                let newRect = CGRect(x: localX, y: localY, width: fixedWidth, height: fixedHeight)
-
-                if abs(newRect.origin.x - lastRect.origin.x) >= 0.5
-                    || abs(newRect.origin.y - lastRect.origin.y) >= 0.5
-                {
-                    lastRect = newRect
-                    baseConfig.sourceRect = newRect
-                    try? await stream.updateConfiguration(baseConfig)
-                }
-            }
-        }
-    }
-
-    private static func currentWindowBounds(windowID: CGWindowID) -> CGRect? {
-        guard
-            let info = CGWindowListCopyWindowInfo([.optionIncludingWindow], windowID)
-                as? [[String: Any]],
-            let dict = info.first?[kCGWindowBounds as String] as? NSDictionary
-        else { return nil }
-        return CGRect(dictionaryRepresentation: dict as CFDictionary)
-    }
-
     private func cleanup(removeOutputFile: Bool) {
-        windowTrackingTask?.cancel()
-        windowTrackingTask = nil
         stream = nil
         streamOutput = nil
+        activeCaptureRegion = nil
         if removeOutputFile {
             assetWriter?.cancelWriting()
         }

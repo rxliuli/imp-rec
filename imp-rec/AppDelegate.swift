@@ -129,12 +129,23 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         selectionOverlay.present { [weak self] selection in
             guard let self, let selection else { return }
             Task { @MainActor in
-                if case .region(let displayID, let globalRect) = selection {
+                switch selection {
+                case .region(let displayID, let globalRect):
                     self.recordingBorderOverlay.show(
                         displayID: displayID, cgGlobalRect: globalRect)
+                case .window(_, let frame):
+                    self.recordingBorderOverlay.show(forWindowFrame: frame)
+                case .display:
+                    break
                 }
                 await self.recorder.startRecording(selection: selection)
                 if self.recorder.isRecording {
+                    if let region = self.recorder.activeCaptureRegion {
+                        self.recordingBorderOverlay.show(
+                            displayID: region.displayID, cgGlobalRect: region.globalRect)
+                    } else {
+                        self.recordingBorderOverlay.hide()
+                    }
                     self.updateIcon(recording: true)
                 } else {
                     self.recordingBorderOverlay.hide()
