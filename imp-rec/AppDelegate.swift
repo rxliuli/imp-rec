@@ -8,6 +8,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private let recorder = ScreenRecorder()
     private let selectionOverlay = CaptureSelectionOverlay()
+    private let recordingBorderOverlay = RecordingBorderOverlay()
     private var isCheckingPermission = false
     private var editorWindow: NSWindow?
     private var editorWindowDelegate: WindowCloseDelegate?
@@ -33,6 +34,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         selectionOverlay.cancel()
+        recordingBorderOverlay.hide()
         if let tempURL = editorState?.videoURL {
             editorState?.cleanup()
             try? FileManager.default.removeItem(at: tempURL)
@@ -90,6 +92,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private func toggleRecording() {
         if recorder.isRecording {
             Task { @MainActor in
+                recordingBorderOverlay.hide()
                 updateIcon(recording: false)
                 let url = await recorder.stopRecording()
                 if let url {
@@ -126,9 +129,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         selectionOverlay.present { [weak self] selection in
             guard let self, let selection else { return }
             Task { @MainActor in
+                if case .region(let displayID, let globalRect) = selection {
+                    self.recordingBorderOverlay.show(
+                        displayID: displayID, cgGlobalRect: globalRect)
+                }
                 await self.recorder.startRecording(selection: selection)
                 if self.recorder.isRecording {
                     self.updateIcon(recording: true)
+                } else {
+                    self.recordingBorderOverlay.hide()
                 }
             }
         }

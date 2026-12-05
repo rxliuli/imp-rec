@@ -80,11 +80,8 @@ class ScreenRecorder: ObservableObject {
                     return
                 }
 
-                let excludedSelf = content.windows.filter {
-                    $0.owningApplication?.processID == selfPID
-                }
-                let displayFilter = SCContentFilter(
-                    display: display, excludingWindows: excludedSelf)
+                let displayFilter = makeSelfExcludingDisplayFilter(
+                    display: display, in: content, selfPID: selfPID)
                 let scale = resolveScale(for: displayFilter, displayID: display.displayID)
                 let (width, height, sourceRect) = computeSnappedCrop(
                     visibleFrame: visibleFrame, displayFrame: display.frame, scale: scale)
@@ -110,11 +107,8 @@ class ScreenRecorder: ObservableObject {
                     logger.warning("Could not resolve display \(displayID) for display capture")
                     return
                 }
-                let excludedSelf = content.windows.filter {
-                    $0.owningApplication?.processID == selfPID
-                }
-                let displayFilter = SCContentFilter(
-                    display: display, excludingWindows: excludedSelf)
+                let displayFilter = makeSelfExcludingDisplayFilter(
+                    display: display, in: content, selfPID: selfPID)
                 let scale = resolveScale(for: displayFilter, displayID: display.displayID)
                 let width = max(2, Int((display.frame.width * scale).rounded()) & ~1)
                 let height = max(2, Int((display.frame.height * scale).rounded()) & ~1)
@@ -132,6 +126,19 @@ class ScreenRecorder: ObservableObject {
             logger.error("Failed to start selection recording: \(error.localizedDescription, privacy: .public)")
             cleanup(removeOutputFile: true)
         }
+    }
+
+    private func makeSelfExcludingDisplayFilter(
+        display: SCDisplay, in content: SCShareableContent, selfPID: pid_t
+    ) -> SCContentFilter {
+        if let selfApp = content.applications.first(where: { $0.processID == selfPID }) {
+            return SCContentFilter(
+                display: display, excludingApplications: [selfApp], exceptingWindows: [])
+        }
+        let excludedSelf = content.windows.filter {
+            $0.owningApplication?.processID == selfPID
+        }
+        return SCContentFilter(display: display, excludingWindows: excludedSelf)
     }
 
     private func startWindowFilterFallback(_ filter: SCContentFilter) async {

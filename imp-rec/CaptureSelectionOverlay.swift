@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import ScreenCaptureKit
 
 /// Selection outcome produced by ``CaptureSelectionOverlay``.
 ///
@@ -245,6 +246,80 @@ enum CaptureGeometry {
 
         return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
     }
+
+    /// Returns the exact boundary point to magnify when resizing `rect` with `handle`.
+    /// Returns `nil` for `.move` since sliding the whole region does not align an edge.
+    static func magnifierFocalPoint(
+        for rect: CGRect,
+        handle: Handle,
+        cursor: CGPoint
+    ) -> CGPoint? {
+        switch handle {
+        case .topLeft:
+            return CGPoint(x: rect.minX, y: rect.maxY)
+        case .topRight:
+            return CGPoint(x: rect.maxX, y: rect.maxY)
+        case .bottomLeft:
+            return CGPoint(x: rect.minX, y: rect.minY)
+        case .bottomRight:
+            return CGPoint(x: rect.maxX, y: rect.minY)
+        case .top:
+            return CGPoint(x: min(max(rect.minX, cursor.x), rect.maxX), y: rect.maxY)
+        case .bottom:
+            return CGPoint(x: min(max(rect.minX, cursor.x), rect.maxX), y: rect.minY)
+        case .left:
+            return CGPoint(x: rect.minX, y: min(max(rect.minY, cursor.y), rect.maxY))
+        case .right:
+            return CGPoint(x: rect.maxX, y: min(max(rect.minY, cursor.y), rect.maxY))
+        case .move:
+            return nil
+        }
+    }
+
+    /// Places the pixel magnifier near `focalPoint` (preferring bottom-right), flipping across
+    /// screen edges and avoiding overlap with `badgeFrame`.
+    static func layoutLoupe(
+        near focalPoint: CGPoint,
+        within bounds: CGRect,
+        loupeSize: CGSize,
+        badgeFrame: CGRect
+    ) -> CGRect {
+        let edgePad: CGFloat = 12
+        let offset: CGFloat = 20
+
+        let rightX = focalPoint.x + offset
+        let leftX = focalPoint.x - loupeSize.width - offset
+        let belowY = focalPoint.y - loupeSize.height - offset
+        let aboveY = focalPoint.y + offset
+
+        let candidates: [CGRect] = [
+            CGRect(x: rightX, y: belowY, width: loupeSize.width, height: loupeSize.height),
+            CGRect(x: leftX, y: belowY, width: loupeSize.width, height: loupeSize.height),
+            CGRect(x: rightX, y: aboveY, width: loupeSize.width, height: loupeSize.height),
+            CGRect(x: leftX, y: aboveY, width: loupeSize.width, height: loupeSize.height),
+        ]
+
+        func inBounds(_ r: CGRect) -> Bool {
+            r.minX >= edgePad - 0.5 && r.maxX <= bounds.width - edgePad + 0.5
+                && r.minY >= edgePad - 0.5 && r.maxY <= bounds.height - edgePad + 0.5
+        }
+
+        if let best = candidates.first(where: {
+            inBounds($0) && (badgeFrame.isEmpty || !$0.insetBy(dx: -6, dy: -6).intersects(badgeFrame))
+        }) {
+            return CGRect(
+                x: best.origin.x.rounded(), y: best.origin.y.rounded(),
+                width: loupeSize.width, height: loupeSize.height)
+        }
+        if let fallback = candidates.first(where: inBounds) {
+            return CGRect(
+                x: fallback.origin.x.rounded(), y: fallback.origin.y.rounded(),
+                width: loupeSize.width, height: loupeSize.height)
+        }
+        let cx = min(max(edgePad, rightX), bounds.width - loupeSize.width - edgePad)
+        let cy = min(max(edgePad, belowY), bounds.height - loupeSize.height - edgePad)
+        return CGRect(x: cx.rounded(), y: cy.rounded(), width: loupeSize.width, height: loupeSize.height)
+    }
 }
 
 // MARK: - Window Discovery
@@ -331,6 +406,7 @@ final class CaptureSelectionOverlay {
             localRect: CGRect,
             activeHandle: CaptureGeometry.Handle?,
             dragStartLocal: CGPoint,
+            currentLocal: CGPoint,
             originalRect: CGRect
         )
     }
@@ -344,6 +420,8 @@ final class CaptureSelectionOverlay {
 
     private var entries: [ScreenEntry] = []
     private var windows: [WindowCandidate] = []
+    private var displaySnapshots: [CGDirectDisplayID: CGImage] = [:]
+    private var snapshotTask: Task<Void, Never>?
     private var primaryScreenHeight: CGFloat = 0
     private var state: State = .hoveringDisplay(displayID: CGMainDisplayID())
     private var keyMonitor: Any?
@@ -437,6 +515,7 @@ final class CaptureSelectionOverlay {
         )
         updateHover(localPoint: initialLocal, on: activeEntry.displayID)
         NSCursor.crosshair.set()
+        refreshDisplaySnapshot(for: activeEntry.displayID)
     }
 
     func cancel() {
@@ -505,12 +584,13 @@ final class CaptureSelectionOverlay {
             switch state {
             case .pressing(let displayID, _, _, _), .draggingNew(let displayID, _, _):
                 state = .hoveringDisplay(displayID: displayID)
-            case .adjusting(let displayID, let rect, .some, _, _):
+            case .adjusting(let displayID, let rect, .some, _, _, _):
                 state = .adjusting(
                     displayID: displayID,
                     localRect: rect,
                     activeHandle: nil,
                     dragStartLocal: .zero,
+                    currentLocal: .zero,
                     originalRect: rect
                 )
             default:
@@ -586,6 +666,62 @@ final class CaptureSelectionOverlay {
             updateHover(localPoint: localPoint, on: activeEntry.displayID)
             NSCursor.crosshair.set()
         }
+        refreshDisplaySnapshot(for: activeEntry.displayID)
+    }
+
+    private func refreshDisplaySnapshot(for displayID: CGDirectDisplayID) {
+        guard isActive, let entry = entry(for: displayID) else { return }
+        let scale = max(1, entry.screen.backingScaleFactor)
+        let targetWidth = max(2, Int((entry.screen.frame.width * scale).rounded()))
+        let targetHeight = max(2, Int((entry.screen.frame.height * scale).rounded()))
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+
+        snapshotTask?.cancel()
+        snapshotTask = Task { [weak self] in
+            do {
+                let content = try await SCShareableContent.excludingDesktopWindows(
+                    false, onScreenWindowsOnly: true)
+                guard !Task.isCancelled else { return }
+                guard
+                    let scDisplay = content.displays.first(where: { $0.displayID == displayID })
+                        ?? content.displays.first
+                else { return }
+
+                let filter: SCContentFilter
+                if let selfApp = content.applications.first(where: { $0.processID == selfPID }) {
+                    filter = SCContentFilter(
+                        display: scDisplay,
+                        excludingApplications: [selfApp],
+                        exceptingWindows: []
+                    )
+                } else {
+                    let excludedSelf = content.windows.filter {
+                        $0.owningApplication?.processID == selfPID
+                    }
+                    filter = SCContentFilter(display: scDisplay, excludingWindows: excludedSelf)
+                }
+
+                let config = SCStreamConfiguration()
+                config.width = targetWidth
+                config.height = targetHeight
+                config.showsCursor = false
+
+                let image = try await SCScreenshotManager.captureImage(
+                    contentFilter: filter, configuration: config)
+                guard !Task.isCancelled else { return }
+
+                await MainActor.run { [weak self] in
+                    guard let self, self.isActive else { return }
+                    self.displaySnapshots[displayID] = image
+                    if let targetEntry = self.entry(for: displayID) {
+                        targetEntry.view.snapshotImage = image
+                        targetEntry.view.needsDisplay = true
+                    }
+                }
+            } catch {
+                // Magnifier gracefully falls back to coordinate readout if snapshot fails.
+            }
+        }
     }
 
     private func refreshAfterTransitionSettle() {
@@ -620,7 +756,7 @@ final class CaptureSelectionOverlay {
             }
             return false
         case 123, 124, 125, 126: // Arrow keys nudge selection in adjusting mode
-            guard case .adjusting(let displayID, let rect, nil, _, _) = state,
+            guard case .adjusting(let displayID, let rect, nil, _, _, _) = state,
                 let entry = entry(for: displayID)
             else { return false }
             let step: CGFloat = event.modifierFlags.contains(.shift) ? 10 : 1
@@ -639,6 +775,7 @@ final class CaptureSelectionOverlay {
                 localRect: nudged,
                 activeHandle: nil,
                 dragStartLocal: .zero,
+                currentLocal: .zero,
                 originalRect: nudged
             )
             syncViews()
@@ -654,9 +791,12 @@ final class CaptureSelectionOverlay {
             if CFAbsoluteTimeGetCurrent() - lastWindowRefreshTime >= 0.25 {
                 refreshVisibleWindows()
             }
+            if displaySnapshots[displayID] == nil {
+                refreshDisplaySnapshot(for: displayID)
+            }
             updateHover(localPoint: localPoint, on: displayID)
             NSCursor.crosshair.set()
-        case .adjusting(let activeDisplayID, let rect, nil, _, _):
+        case .adjusting(let activeDisplayID, let rect, nil, _, _, _):
             if displayID == activeDisplayID,
                 let entry = entry(for: displayID),
                 entry.view.isPointInActionBar(localPoint)
@@ -680,7 +820,7 @@ final class CaptureSelectionOverlay {
         }
 
         var wasAdjusting = false
-        if case .adjusting(let activeDisplayID, let rect, nil, _, _) = state {
+        if case .adjusting(let activeDisplayID, let rect, nil, _, _, _) = state {
             wasAdjusting = true
             if displayID == activeDisplayID,
                 let handle = CaptureGeometry.hitTest(point: localPoint, in: rect)
@@ -690,10 +830,13 @@ final class CaptureSelectionOverlay {
                     localRect: rect,
                     activeHandle: handle,
                     dragStartLocal: localPoint,
+                    currentLocal: localPoint,
                     originalRect: rect
                 )
                 if handle == .move {
                     NSCursor.closedHand.set()
+                } else {
+                    refreshDisplaySnapshot(for: displayID)
                 }
                 syncViews()
                 return
@@ -731,6 +874,7 @@ final class CaptureSelectionOverlay {
             if hypot(clamped.x - anchor.x, clamped.y - anchor.y) >= 5 {
                 state = .draggingNew(
                     displayID: pressDisplayID, anchorLocal: anchor, currentLocal: clamped)
+                refreshDisplaySnapshot(for: pressDisplayID)
                 syncViews()
             }
 
@@ -744,9 +888,13 @@ final class CaptureSelectionOverlay {
                 displayID: dragDisplayID, anchorLocal: anchor, currentLocal: clamped)
             syncViews()
 
-        case .adjusting(let adjDisplayID, _, let handle?, let dragStart, let originalRect):
+        case .adjusting(let adjDisplayID, _, let handle?, let dragStart, _, let originalRect):
             guard adjDisplayID == displayID, let entry = entry(for: displayID) else { return }
             let bounds = CGRect(origin: .zero, size: entry.screen.frame.size)
+            let clamped = CGPoint(
+                x: min(max(0, localPoint.x), bounds.width),
+                y: min(max(0, localPoint.y), bounds.height)
+            )
             let delta = CGSize(
                 width: localPoint.x - dragStart.x,
                 height: localPoint.y - dragStart.y
@@ -758,6 +906,7 @@ final class CaptureSelectionOverlay {
                 localRect: updated,
                 activeHandle: handle,
                 dragStartLocal: dragStart,
+                currentLocal: clamped,
                 originalRect: originalRect
             )
             syncViews()
@@ -798,18 +947,20 @@ final class CaptureSelectionOverlay {
                     localRect: rect,
                     activeHandle: nil,
                     dragStartLocal: .zero,
+                    currentLocal: .zero,
                     originalRect: rect
                 )
                 syncViews()
                 NSCursor.arrow.set()
             }
 
-        case .adjusting(let adjDisplayID, let rect, .some, _, _):
+        case .adjusting(let adjDisplayID, let rect, .some, _, _, _):
             state = .adjusting(
                 displayID: adjDisplayID,
                 localRect: rect,
                 activeHandle: nil,
                 dragStartLocal: .zero,
+                currentLocal: .zero,
                 originalRect: rect
             )
             syncViews()
@@ -851,7 +1002,7 @@ final class CaptureSelectionOverlay {
     }
 
     private func confirmAdjustedRegion() {
-        guard case .adjusting(let displayID, let localRect, _, _, _) = state,
+        guard case .adjusting(let displayID, let localRect, _, _, _, _) = state,
             let entry = entry(for: displayID)
         else {
             return
@@ -875,6 +1026,9 @@ final class CaptureSelectionOverlay {
         pendingResumeWorkItem = nil
         pendingSettleWorkItem?.cancel()
         pendingSettleWorkItem = nil
+        snapshotTask?.cancel()
+        snapshotTask = nil
+        displaySnapshots.removeAll()
         isOccluded = false
 
         if let keyMonitor {
@@ -970,18 +1124,31 @@ final class CaptureSelectionOverlay {
                 where activeID == entry.displayID:
                 let rect = CaptureGeometry.normalizedRect(from: anchor, to: current)
                 let dims = CaptureGeometry.evenPixelDimensions(for: rect, scale: scale)
+                let loupe = makeLoupeState(focalLocal: current, on: entry)
                 renderState = .draggingRegion(
                     rect: rect,
-                    badge: "\(dims.width) × \(dims.height)"
+                    badge: "\(dims.width) × \(dims.height)",
+                    loupe: loupe
                 )
 
-            case .adjusting(let activeID, let localRect, let activeHandle, _, _)
+            case .adjusting(
+                let activeID, let localRect, let activeHandle, _, let currentLocal, _)
                 where activeID == entry.displayID:
                 let dims = CaptureGeometry.evenPixelDimensions(for: localRect, scale: scale)
+                let loupe: SelectionOverlayView.LoupeState?
+                if let activeHandle,
+                    let focal = CaptureGeometry.magnifierFocalPoint(
+                        for: localRect, handle: activeHandle, cursor: currentLocal)
+                {
+                    loupe = makeLoupeState(focalLocal: focal, on: entry)
+                } else {
+                    loupe = nil
+                }
                 renderState = .adjustingRegion(
                     rect: localRect,
                     badge: "\(dims.width) × \(dims.height)",
-                    showControls: activeHandle == nil
+                    showControls: activeHandle == nil,
+                    loupe: loupe
                 )
 
             default:
@@ -990,6 +1157,21 @@ final class CaptureSelectionOverlay {
 
             entry.view.renderState = renderState
         }
+    }
+
+    private func makeLoupeState(
+        focalLocal: CGPoint, on entry: ScreenEntry
+    ) -> SelectionOverlayView.LoupeState {
+        let globalAppKit = CGPoint(
+            x: entry.screen.frame.minX + focalLocal.x,
+            y: entry.screen.frame.minY + focalLocal.y
+        )
+        let cgX = Int(globalAppKit.x.rounded())
+        let cgY = Int((primaryScreenHeight - globalAppKit.y).rounded())
+        return SelectionOverlayView.LoupeState(
+            focalLocal: focalLocal,
+            coordText: "(\(cgX), \(cgY))"
+        )
     }
 
     private func entry(for displayID: CGDirectDisplayID) -> ScreenEntry? {
@@ -1065,16 +1247,22 @@ private final class OverlayPanel: NSPanel {
 // MARK: - Overlay View
 
 private final class SelectionOverlayView: NSView {
+    struct LoupeState {
+        let focalLocal: CGPoint
+        let coordText: String
+    }
+
     enum RenderState {
         case dimOnly
         case hoveredWindow(rect: CGRect, badge: String, hint: String)
         case hoveredDisplay(rect: CGRect, badge: String, hint: String)
-        case draggingRegion(rect: CGRect, badge: String)
-        case adjustingRegion(rect: CGRect, badge: String, showControls: Bool)
+        case draggingRegion(rect: CGRect, badge: String, loupe: LoupeState?)
+        case adjustingRegion(rect: CGRect, badge: String, showControls: Bool, loupe: LoupeState?)
     }
 
     let screen: NSScreen
     let displayID: CGDirectDisplayID
+    var snapshotImage: CGImage?
 
     var onMouseMoved: ((CGPoint) -> Void)?
     var onMouseDown: ((CGPoint) -> Void)?
@@ -1153,7 +1341,7 @@ private final class SelectionOverlayView: NSView {
 
     private func updateActionBar() {
         switch renderState {
-        case .adjustingRegion(let rect, let badge, let showControls):
+        case .adjustingRegion(let rect, let badge, let showControls, _):
             let badgeSize = measureBadgeSize(badge)
             let layout = CaptureGeometry.layoutChrome(
                 for: rect,
@@ -1169,8 +1357,17 @@ private final class SelectionOverlayView: NSView {
                 actionBar.isHidden = true
             }
 
-        case .hoveredWindow(let rect, let badge, _),
-            .draggingRegion(let rect, let badge):
+        case .hoveredWindow(let rect, let badge, _):
+            actionBar.isHidden = true
+            let layout = CaptureGeometry.layoutChrome(
+                for: rect,
+                within: bounds,
+                badgeSize: measureBadgeSize(badge),
+                actionBarSize: nil
+            )
+            currentBadgeFrame = layout.badgeFrame
+
+        case .draggingRegion(let rect, let badge, _):
             actionBar.isHidden = true
             let layout = CaptureGeometry.layoutChrome(
                 for: rect,
@@ -1221,7 +1418,7 @@ private final class SelectionOverlayView: NSView {
             drawBadge(badge, in: currentBadgeFrame)
             drawHintPill(hint)
 
-        case .draggingRegion(let rect, let badge):
+        case .draggingRegion(let rect, let badge, let loupe):
             if rect.width >= 2 && rect.height >= 2 {
                 drawScrim(in: ctx, cutout: rect, cornerRadius: 0, scrimColor: scrimColor)
                 drawRegionBorder(in: ctx, rect: rect, drawHandles: false)
@@ -1230,11 +1427,17 @@ private final class SelectionOverlayView: NSView {
                 ctx.setFillColor(scrimColor)
                 ctx.fill(bounds)
             }
+            if let loupe {
+                drawLoupe(in: ctx, state: loupe)
+            }
 
-        case .adjustingRegion(let rect, let badge, _):
+        case .adjustingRegion(let rect, let badge, _, let loupe):
             drawScrim(in: ctx, cutout: rect, cornerRadius: 0, scrimColor: scrimColor)
             drawRegionBorder(in: ctx, rect: rect, drawHandles: true)
             drawBadge(badge, in: currentBadgeFrame)
+            if let loupe {
+                drawLoupe(in: ctx, state: loupe)
+            }
         }
     }
 
@@ -1281,14 +1484,18 @@ private final class SelectionOverlayView: NSView {
                 1, min(safeBounds.maxY, rect.maxY) - max(safeBounds.minY, rect.minY))
         )
 
-        // Subtle dark halo so white border stays crisp on light-mode windows
+        // Subtle dark dashed halo so white dashed border stays crisp on light-mode windows
+        // and matches the live recording border seamlessly.
+        let dashLengths: [CGFloat] = [5, 4]
+        ctx.setLineDash(phase: 0, lengths: dashLengths)
         ctx.setStrokeColor(NSColor.black.withAlphaComponent(0.45).cgColor)
-        ctx.setLineWidth(3)
+        ctx.setLineWidth(2.5)
         ctx.stroke(strokeRect)
 
-        ctx.setStrokeColor(NSColor.white.cgColor)
+        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.95).cgColor)
         ctx.setLineWidth(1.5)
         ctx.stroke(strokeRect)
+        ctx.setLineDash(phase: 0, lengths: [])
 
         if drawHandles {
             let points = [
@@ -1366,6 +1573,145 @@ private final class SelectionOverlayView: NSView {
             y: rect.minY + (rect.height - textSize.height) / 2
         )
         attributedString.draw(at: textPoint)
+    }
+
+    private func drawLoupe(in ctx: CGContext, state: LoupeState) {
+        let loupeSize = CGSize(width: 136, height: 132)
+        let footerHeight: CGFloat = 28
+        let loupeRect = CaptureGeometry.layoutLoupe(
+            near: state.focalLocal,
+            within: bounds,
+            loupeSize: loupeSize,
+            badgeFrame: currentBadgeFrame
+        )
+        let viewportRect = CGRect(
+            x: loupeRect.minX,
+            y: loupeRect.minY + footerHeight,
+            width: loupeRect.width,
+            height: loupeRect.height - footerHeight
+        )
+        let footerRect = CGRect(
+            x: loupeRect.minX,
+            y: loupeRect.minY,
+            width: loupeRect.width,
+            height: footerHeight
+        )
+
+        let cornerRadius: CGFloat = 8
+        let cardPath = CGPath(
+            roundedRect: loupeRect, cornerWidth: cornerRadius, cornerHeight: cornerRadius,
+            transform: nil)
+
+        // Subtle card shadow
+        ctx.saveGState()
+        ctx.setShadow(
+            offset: CGSize(width: 0, height: -4), blur: 14,
+            color: NSColor.black.withAlphaComponent(0.45).cgColor)
+        ctx.addPath(cardPath)
+        ctx.setFillColor(NSColor(white: 0.1, alpha: 0.96).cgColor)
+        ctx.fillPath()
+        ctx.restoreGState()
+
+        // Clipped interior
+        ctx.saveGState()
+        ctx.addPath(cardPath)
+        ctx.clip()
+
+        // Pixel viewport background (shows dark charcoal for out-of-bounds margin at screen edges)
+        ctx.setFillColor(NSColor(white: 0.08, alpha: 1.0).cgColor)
+        ctx.fill(viewportRect)
+
+        if let snapshot = snapshotImage, bounds.width > 0, bounds.height > 0 {
+            let scaleX = CGFloat(snapshot.width) / bounds.width
+            let scaleY = CGFloat(snapshot.height) / bounds.height
+            let samplePointsW: CGFloat = 17
+            let samplePointsH: CGFloat = 13
+            let cropW = samplePointsW * scaleX
+            let cropH = samplePointsH * scaleY
+            let focalPxX = state.focalLocal.x * scaleX
+            let focalPxY = (bounds.height - state.focalLocal.y) * scaleY
+
+            let desiredCrop = CGRect(
+                x: focalPxX - cropW / 2,
+                y: focalPxY - cropH / 2,
+                width: cropW,
+                height: cropH
+            )
+            let imageBounds = CGRect(
+                x: 0, y: 0, width: CGFloat(snapshot.width), height: CGFloat(snapshot.height))
+            let validCrop = desiredCrop.intersection(imageBounds).integral
+
+            if !validCrop.isEmpty, let cropped = snapshot.cropping(to: validCrop) {
+                let destX =
+                    viewportRect.minX
+                    + ((validCrop.minX - desiredCrop.minX) / desiredCrop.width) * viewportRect.width
+                let destW = (validCrop.width / desiredCrop.width) * viewportRect.width
+                let destMinY =
+                    viewportRect.maxY
+                    - ((validCrop.maxY - desiredCrop.minY) / desiredCrop.height)
+                    * viewportRect.height
+                let destH = (validCrop.height / desiredCrop.height) * viewportRect.height
+                let destRect = CGRect(x: destX, y: destMinY, width: destW, height: destH)
+
+                ctx.interpolationQuality = .none
+                ctx.draw(cropped, in: destRect)
+            }
+        }
+
+        // Crosshair framing the exact center pixel
+        let midX = viewportRect.midX.rounded()
+        let midY = viewportRect.midY.rounded()
+        let centerBox = CGRect(x: midX - 4, y: midY - 4, width: 8, height: 8)
+        let accent = NSColor.controlAccentColor.withAlphaComponent(0.85).cgColor
+
+        ctx.setStrokeColor(accent)
+        ctx.setLineWidth(1)
+        ctx.beginPath()
+        ctx.move(to: CGPoint(x: viewportRect.minX, y: midY + 0.5))
+        ctx.addLine(to: CGPoint(x: centerBox.minX, y: midY + 0.5))
+        ctx.move(to: CGPoint(x: centerBox.maxX, y: midY + 0.5))
+        ctx.addLine(to: CGPoint(x: viewportRect.maxX, y: midY + 0.5))
+        ctx.move(to: CGPoint(x: midX + 0.5, y: viewportRect.minY))
+        ctx.addLine(to: CGPoint(x: midX + 0.5, y: centerBox.minY))
+        ctx.move(to: CGPoint(x: midX + 0.5, y: centerBox.maxY))
+        ctx.addLine(to: CGPoint(x: midX + 0.5, y: viewportRect.maxY))
+        ctx.strokePath()
+
+        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.9).cgColor)
+        ctx.setLineWidth(1)
+        ctx.stroke(centerBox.insetBy(dx: 0.5, dy: 0.5))
+
+        // Footer bar + divider
+        ctx.setFillColor(NSColor(white: 0.11, alpha: 0.96).cgColor)
+        ctx.fill(footerRect)
+        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.14).cgColor)
+        ctx.setLineWidth(1)
+        ctx.beginPath()
+        ctx.move(to: CGPoint(x: footerRect.minX, y: footerRect.maxY + 0.5))
+        ctx.addLine(to: CGPoint(x: footerRect.maxX, y: footerRect.maxY + 0.5))
+        ctx.strokePath()
+
+        let coordAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium),
+            .foregroundColor: NSColor.white.withAlphaComponent(0.92),
+        ]
+        let coordStr = NSAttributedString(string: state.coordText, attributes: coordAttrs)
+        let coordSize = coordStr.size()
+        coordStr.draw(
+            at: CGPoint(
+                x: (footerRect.midX - coordSize.width / 2).rounded(),
+                y: (footerRect.midY - coordSize.height / 2).rounded()
+            ))
+
+        ctx.restoreGState()
+
+        // Crisp card outer stroke
+        ctx.saveGState()
+        ctx.addPath(cardPath)
+        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.24).cgColor)
+        ctx.setLineWidth(1)
+        ctx.strokePath()
+        ctx.restoreGState()
     }
 }
 
