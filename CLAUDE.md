@@ -28,7 +28,8 @@ open build/Debug/imp-rec.app
 | File | Purpose |
 |------|---------|
 | `ImpRecApp.swift` | `@main` entry point |
-| `AppDelegate.swift` | `NSStatusItem` setup, click handling, popover |
+| `AppDelegate.swift` | `NSStatusItem` setup, click handling, overlay entry, editor window |
+| `CaptureSelectionOverlay.swift` | Unified multi-display hover-window & custom region selection overlay |
 | `ScreenRecorder.swift` | ScreenCaptureKit capture + AVAssetWriter |
 | `WindowCornerMask.swift` | Rounded-corner alpha silhouette extraction and per-frame corner gap fill |
 | `RecordingPopoverView.swift` | Post-recording SwiftUI popover |

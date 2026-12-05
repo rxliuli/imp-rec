@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import ScreenCaptureKit
 import SwiftUI
 
@@ -6,6 +7,8 @@ import SwiftUI
 class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private let recorder = ScreenRecorder()
+    private let selectionOverlay = CaptureSelectionOverlay()
+    private var isCheckingPermission = false
     private var editorWindow: NSWindow?
     private var editorWindowDelegate: WindowCloseDelegate?
     private var editorState: EditorState?
@@ -13,9 +16,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         cleanupStaleTempRecordings()
         setupStatusItem()
-        setupContentPicker()
 
-        presentPicker()
+        presentSelection()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -23,13 +25,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !recorder.isRecording {
-            presentPicker()
+        if !recorder.isRecording && !selectionOverlay.isPresenting {
+            presentSelection()
         }
         return false
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        selectionOverlay.cancel()
         if let tempURL = editorState?.videoURL {
             editorState?.cleanup()
             try? FileManager.default.removeItem(at: tempURL)
@@ -37,7 +40,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         if recorder.isRecording {
             recorder.cancelRecording()
         }
-        SCContentSharingPicker.shared.remove(self)
     }
 
     private func cleanupStaleTempRecordings() {
@@ -76,14 +78,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func setupContentPicker() {
-        let picker = SCContentSharingPicker.shared
-        picker.add(self)
-        var config = SCContentSharingPickerConfiguration()
-        config.allowedPickerModes = [.singleWindow, .singleDisplay]
-        picker.defaultConfiguration = config
-    }
-
     @objc private func handleClick(_ sender: NSStatusBarButton) {
         guard let event = NSApp.currentEvent else { return }
         if event.type == .rightMouseUp {
@@ -98,20 +92,46 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             Task { @MainActor in
                 updateIcon(recording: false)
                 let url = await recorder.stopRecording()
-                SCContentSharingPicker.shared.isActive = false
                 if let url {
                     showEditor(with: url)
                 }
             }
+        } else if selectionOverlay.isPresenting {
+            selectionOverlay.cancel()
         } else {
-            presentPicker()
+            presentSelection()
         }
     }
 
-    private func presentPicker() {
-        let picker = SCContentSharingPicker.shared
-        picker.isActive = true
-        picker.present()
+    private func presentSelection() {
+        guard !recorder.isRecording, !isCheckingPermission else { return }
+
+        if CGPreflightScreenCaptureAccess() {
+            presentOverlay()
+            return
+        }
+
+        isCheckingPermission = true
+        Task { @MainActor in
+            defer { isCheckingPermission = false }
+            if (try? await SCShareableContent.excludingDesktopWindows(
+                false, onScreenWindowsOnly: true)) != nil
+            {
+                presentOverlay()
+            }
+        }
+    }
+
+    private func presentOverlay() {
+        selectionOverlay.present { [weak self] selection in
+            guard let self, let selection else { return }
+            Task { @MainActor in
+                await self.recorder.startRecording(selection: selection)
+                if self.recorder.isRecording {
+                    self.updateIcon(recording: true)
+                }
+            }
+        }
     }
 
     private func updateIcon(recording: Bool) {
@@ -206,33 +226,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             window?.contentView = nil
             if let tempURL {
                 try? FileManager.default.removeItem(at: tempURL)
-            }
-        }
-    }
-}
-
-extension AppDelegate: SCContentSharingPickerObserver {
-    nonisolated func contentSharingPicker(
-        _ picker: SCContentSharingPicker, didCancelFor stream: SCStream?
-    ) {
-        Task { @MainActor in
-            SCContentSharingPicker.shared.isActive = false
-        }
-    }
-
-    nonisolated func contentSharingPickerStartDidFailWithError(_ error: any Error) {
-        print("Content sharing picker failed: \(error)")
-    }
-
-    nonisolated func contentSharingPicker(
-        _ picker: SCContentSharingPicker,
-        didUpdateWith filter: SCContentFilter,
-        for stream: SCStream?
-    ) {
-        Task { @MainActor in
-            await recorder.startRecording(with: filter)
-            if recorder.isRecording {
-                updateIcon(recording: true)
             }
         }
     }

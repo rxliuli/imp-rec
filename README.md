@@ -8,7 +8,7 @@ A lightweight, open-source screen recorder for macOS. Menu bar only, zero config
 
 - **Menu bar only** — lives in the menu bar with negligible idle footprint, no Dock icon
 - **One-click recording** — left-click to start/stop, right-click for menu
-- **Window or display** — system picker lets you choose what to record
+- **Window, region, or display** — hover and click to record a window or display, or drag to select and fine-tune a custom rectangular region
 - **Built-in editor** — trim your recording with frame-precise controls before saving
 - **Good compression** — records via ScreenCaptureKit (hardware), exports via ffmpeg x264 or VideoToolbox H.264
 - **Keyboard shortcuts** — Space (play/pause), ←→ (frame step), `,`/`.` (frame step)
