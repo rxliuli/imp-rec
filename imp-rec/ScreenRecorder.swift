@@ -38,10 +38,11 @@ class ScreenRecorder: ObservableObject {
                     filter: cropped.filter,
                     config: cropped.config,
                     width: cropped.width,
-                    height: cropped.height
+                    height: cropped.height,
+                    cornerMask: cropped.cornerMask
                 )
                 logger.notice(
-                    "Started display-cropped capture \(cropped.width)x\(cropped.height) sourceRect=(\(cropped.config.sourceRect.origin.x),\(cropped.config.sourceRect.origin.y),\(cropped.config.sourceRect.width),\(cropped.config.sourceRect.height)) excluded=\(cropped.excludedCount)"
+                    "Started display-cropped capture \(cropped.width)x\(cropped.height) sourceRect=(\(cropped.config.sourceRect.origin.x),\(cropped.config.sourceRect.origin.y),\(cropped.config.sourceRect.width),\(cropped.config.sourceRect.height)) excluded=\(cropped.excludedCount) cornerRemaps=\(cropped.cornerMask?.remaps.count ?? 0)"
                 )
                 startWindowTracking(
                     windowID: cropped.windowID,
@@ -60,9 +61,25 @@ class ScreenRecorder: ObservableObject {
         do {
             let (width, height) = resolveDimensions(for: filter)
             let config = makeBaseConfiguration(width: width, height: height)
-            try await startStream(filter: filter, config: config, width: width, height: height)
+            let isNonDisplay = filter.style != .display
+            let streamCornerMaskScale: CGFloat? =
+                isNonDisplay
+                ? CGFloat(filter.pointPixelScale > 0 ? filter.pointPixelScale : 2)
+                : nil
+            if isNonDisplay {
+                config.pixelFormat = kCVPixelFormatType_32BGRA
+                config.ignoreShadowsSingleWindow = true
+                config.shouldBeOpaque = false
+            }
+            try await startStream(
+                filter: filter,
+                config: config,
+                width: width,
+                height: height,
+                streamCornerMaskScale: streamCornerMaskScale
+            )
             logger.notice(
-                "Started picker-filter capture \(width)x\(height) style=\(filter.style.rawValue)"
+                "Started picker-filter capture \(width)x\(height) style=\(filter.style.rawValue) autoCornerMask=\(isNonDisplay)"
             )
         } catch {
             logger.error("Failed to start recording: \(error.localizedDescription, privacy: .public)")
@@ -106,7 +123,9 @@ class ScreenRecorder: ObservableObject {
         filter: SCContentFilter,
         config: SCStreamConfiguration,
         width: Int,
-        height: Int
+        height: Int,
+        cornerMask: WindowCornerMask? = nil,
+        streamCornerMaskScale: CGFloat? = nil
     ) async throws {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd-HHmmss"
@@ -124,12 +143,35 @@ class ScreenRecorder: ObservableObject {
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
         input.expectsMediaDataInRealTime = true
         writer.add(input)
+
+        var pixelBufferAdaptor: AVAssetWriterInputPixelBufferAdaptor?
+        let needsAdaptor = (cornerMask != nil && !(cornerMask?.isEmpty ?? true))
+            || streamCornerMaskScale != nil
+        if needsAdaptor {
+            let sourceAttributes: [String: Any] = [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: width,
+                kCVPixelBufferHeightKey as String: height,
+                kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+            ]
+            pixelBufferAdaptor = AVAssetWriterInputPixelBufferAdaptor(
+                assetWriterInput: input,
+                sourcePixelBufferAttributes: sourceAttributes
+            )
+        }
+
         writer.startWriting()
 
         assetWriter = writer
         videoInput = input
 
-        let output = RecordingStreamOutput(assetWriter: writer, videoInput: input)
+        let output = RecordingStreamOutput(
+            assetWriter: writer,
+            videoInput: input,
+            pixelBufferAdaptor: pixelBufferAdaptor,
+            cornerMask: cornerMask,
+            streamCornerMaskScale: streamCornerMaskScale
+        )
         streamOutput = output
 
         let scStream = SCStream(filter: filter, configuration: config, delegate: nil)
@@ -175,6 +217,7 @@ class ScreenRecorder: ObservableObject {
         let displayFrame: CGRect
         let windowID: CGWindowID
         let excludedCount: Int
+        let cornerMask: WindowCornerMask?
     }
 
     @available(macOS 15.2, *)
@@ -247,6 +290,23 @@ class ScreenRecorder: ObservableObject {
             let config = makeBaseConfiguration(width: width, height: height)
             config.sourceRect = CGRect(x: localX, y: localY, width: snappedW, height: snappedH)
 
+            let capturedRect = CGRect(
+                x: display.frame.origin.x + localX,
+                y: display.frame.origin.y + localY,
+                width: snappedW,
+                height: snappedH
+            )
+            let cornerMask = await WindowCornerMask.capture(
+                for: targetWindow,
+                capturedRect: capturedRect,
+                outputWidth: width,
+                outputHeight: height,
+                scale: scale
+            )
+            if cornerMask != nil {
+                config.pixelFormat = kCVPixelFormatType_32BGRA
+            }
+
             return DisplayCroppedCapture(
                 filter: displayFilter,
                 config: config,
@@ -254,7 +314,8 @@ class ScreenRecorder: ObservableObject {
                 height: height,
                 displayFrame: display.frame,
                 windowID: targetWindow.windowID,
-                excludedCount: excludedWindows.count
+                excludedCount: excludedWindows.count,
+                cornerMask: cornerMask
             )
         } catch {
             logger.warning(
@@ -326,11 +387,23 @@ class ScreenRecorder: ObservableObject {
 class RecordingStreamOutput: NSObject, SCStreamOutput {
     private let assetWriter: AVAssetWriter
     private let videoInput: AVAssetWriterInput
+    private let pixelBufferAdaptor: AVAssetWriterInputPixelBufferAdaptor?
+    private var cornerMask: WindowCornerMask?
+    private var pendingStreamMaskScale: CGFloat?
     private var sessionStarted = false
 
-    init(assetWriter: AVAssetWriter, videoInput: AVAssetWriterInput) {
+    init(
+        assetWriter: AVAssetWriter,
+        videoInput: AVAssetWriterInput,
+        pixelBufferAdaptor: AVAssetWriterInputPixelBufferAdaptor? = nil,
+        cornerMask: WindowCornerMask? = nil,
+        streamCornerMaskScale: CGFloat? = nil
+    ) {
         self.assetWriter = assetWriter
         self.videoInput = videoInput
+        self.pixelBufferAdaptor = pixelBufferAdaptor
+        self.cornerMask = cornerMask
+        self.pendingStreamMaskScale = cornerMask == nil ? streamCornerMaskScale : nil
     }
 
     func stream(
@@ -359,8 +432,39 @@ class RecordingStreamOutput: NSObject, SCStreamOutput {
             sessionStarted = true
         }
 
-        if videoInput.isReadyForMoreMediaData {
-            videoInput.append(sampleBuffer)
+        guard videoInput.isReadyForMoreMediaData else { return }
+
+        if let scale = pendingStreamMaskScale,
+            let srcBuffer = CMSampleBufferGetImageBuffer(sampleBuffer)
+        {
+            pendingStreamMaskScale = nil
+            let detected = WindowCornerMask.build(from: srcBuffer, scale: scale)
+            if !detected.isEmpty {
+                cornerMask = detected
+                logger.notice(
+                    "Detected \(detected.remaps.count) stream corner remaps from picker-filter alpha"
+                )
+            }
         }
+
+        if let cornerMask,
+            let pixelBufferAdaptor,
+            let srcBuffer = CMSampleBufferGetImageBuffer(sampleBuffer),
+            let pool = pixelBufferAdaptor.pixelBufferPool
+        {
+            var dstBufferOpt: CVPixelBuffer?
+            let status = CVPixelBufferPoolCreatePixelBuffer(
+                kCFAllocatorDefault, pool, &dstBufferOpt)
+            if status == kCVReturnSuccess, let dstBuffer = dstBufferOpt {
+                CVBufferPropagateAttachments(srcBuffer, dstBuffer)
+                if cornerMask.apply(from: srcBuffer, to: dstBuffer) {
+                    pixelBufferAdaptor.append(
+                        dstBuffer, withPresentationTime: sampleBuffer.presentationTimeStamp)
+                    return
+                }
+            }
+        }
+
+        videoInput.append(sampleBuffer)
     }
 }

@@ -30,5 +30,6 @@ open build/Debug/imp-rec.app
 | `ImpRecApp.swift` | `@main` entry point |
 | `AppDelegate.swift` | `NSStatusItem` setup, click handling, popover |
 | `ScreenRecorder.swift` | ScreenCaptureKit capture + AVAssetWriter |
+| `WindowCornerMask.swift` | Rounded-corner alpha silhouette extraction and per-frame corner gap fill |
 | `RecordingPopoverView.swift` | Post-recording SwiftUI popover |
 | `SaveDirectoryStore.swift` | One-time save folder selection and security-scoped bookmark persistence |
