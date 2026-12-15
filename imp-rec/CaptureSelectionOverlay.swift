@@ -324,11 +324,21 @@ enum CaptureGeometry {
 
 // MARK: - Window Discovery
 
-private struct WindowCandidate {
+struct WindowCandidate {
     let windowID: CGWindowID
     let cgFrame: CGRect
     let appKitFrame: CGRect
     let ownerName: String
+
+    /// Capturable application window layers: normal (`0`), floating (`3`), modal panels (`8`),
+    /// and utility panels (`19`), while excluding desktop backdrops (`< 0`) and system UI layers
+    /// (`>= dockWindow`, such as Dock, Notification Center, Menubar, status bar, and overlays).
+    static let capturableLayerRange =
+        Int(CGWindowLevelForKey(.normalWindow))..<Int(CGWindowLevelForKey(.dockWindow))
+
+    static func isCapturableLayer(_ layer: Int) -> Bool {
+        capturableLayerRange.contains(layer)
+    }
 
     static func visibleWindows(
         excludingPID: pid_t,
@@ -342,12 +352,24 @@ private struct WindowCandidate {
             return []
         }
 
+        return filterWindows(
+            from: list,
+            excludingPID: excludingPID,
+            primaryScreenHeight: primaryScreenHeight
+        )
+    }
+
+    static func filterWindows(
+        from list: [[String: Any]],
+        excludingPID: pid_t,
+        primaryScreenHeight: CGFloat
+    ) -> [WindowCandidate] {
         var result: [WindowCandidate] = []
         result.reserveCapacity(list.count)
 
         for info in list {
             guard
-                let layer = info[kCGWindowLayer as String] as? Int, layer == 0,
+                let layer = info[kCGWindowLayer as String] as? Int, isCapturableLayer(layer),
                 let ownerPID = info[kCGWindowOwnerPID as String] as? pid_t, ownerPID != excludingPID,
                 let windowNumber = info[kCGWindowNumber as String] as? UInt32,
                 let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
@@ -1232,7 +1254,10 @@ private final class OverlayPanel: NSPanel {
         level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 1)
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
         isOpaque = false
-        backgroundColor = .clear
+        // Use a minimal non-zero background color rather than `.clear` so WindowServer routes
+        // mouse events across the entire overlay frame instead of passing clicks through the
+        // transparent window-highlight cutout to underlying windows.
+        backgroundColor = NSColor(white: 0, alpha: 0.004)
         hasShadow = false
         acceptsMouseMovedEvents = true
         ignoresMouseEvents = false
